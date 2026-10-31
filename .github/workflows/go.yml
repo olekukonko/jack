@@ -21,9 +21,15 @@ jobs:
       with:
         go-version: '1.23'
 
+    # lab/ is a scratch space for experiments: it is excluded from every gate so
+    # a half-finished experiment can never fail the pipeline.
+    # `go list -e` keeps enumerating even if a package in lab/ does not parse.
+    - name: Build
+      run: go build $(go list -e ./... | grep -v '/lab')
+
     - name: Vet
-      run: go vet ./...
+      run: go vet $(go list -e ./... | grep -v '/lab')
 
     # The race detector is the point of this library; run it in CI.
     - name: Test
-      run: go test -race -v ./...
+      run: go test -race -v $(go list -e ./... | grep -v '/lab')

@@ -103,10 +103,9 @@ type Routine struct {
 	Cron     string        // Cron expression (e.g., "0 0 * * *" for daily at midnight, "@every 1m")
 }
 
-// Package jack provides utilities for safe, context-aware function execution with mutex protection.
-// It includes methods to execute functions with panic recovery, context cancellation support,
-// and mutex locking, eliminating the need for verbose boilerplate when handling timeouts or cancellations.
 // CaughtPanic represents a panic that was caught during execution.
+// It is returned by every component that runs user callbacks, so panicking code
+// surfaces as a value instead of unwinding the caller's goroutine.
 type CaughtPanic struct {
 	Value interface{} // The value passed to panic()
 	Stack []byte      // The stack trace (may be empty if not collected)

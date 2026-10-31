@@ -1,4 +1,3 @@
-// waitgroup.go
 package jack
 
 import (

@@ -4,3 +4,4 @@ lab
 tmp
 _test/
 _example
+.DS_Store
