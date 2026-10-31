@@ -72,7 +72,10 @@ func RoutineWithOnDone(fn func(info RoutineInfo)) RoutineOption {
 	return func(r *Routines) { r.onDone = fn }
 }
 
-// RoutineWithIDGenerator replaces the default sequential ID generator.
+// RoutineWithIDGenerator sets the base-name generator used to build routine IDs.
+// The tracker appends a monotonic sequence number ("<base>#<n>") so IDs stay
+// unique even when two routines share a label; the generator should therefore
+// return a stable prefix rather than a complete unique ID.
 func RoutineWithIDGenerator(fn func(label string) string) RoutineOption {
 	return func(r *Routines) { r.idGen = fn }
 }
@@ -381,19 +384,23 @@ func (r *Routines) resetState(id string) {
 }
 
 // finish records the terminal state and invokes the onDone callback.
+// The snapshot handed to the callback is built while the lock is held: taking
+// it afterwards raced with a concurrent finish() writing the same fields.
 func (r *Routines) finish(id string, state RoutineState, err error, stack []byte) {
 	r.mu.Lock()
 	info, ok := r.entries[id]
+	var snapshot RoutineInfo
 	if ok {
 		info.State = state
 		info.Err = err
 		info.EndedAt = time.Now()
 		info.Stack = stack
+		snapshot = *info
 	}
 	r.evictIfNeeded()
 	r.mu.Unlock()
 	if ok && r.onDone != nil {
-		r.onDone(*info)
+		r.onDone(snapshot)
 	}
 }
 
@@ -417,10 +424,18 @@ func (r *Routines) evictIfNeeded() {
 	}
 }
 
-// nextID returns a unique label-scoped ID using a monotonic counter.
+// nextID returns a unique label-scoped ID. The configured generator supplies the
+// base name (default: the label); a monotonic sequence is appended to keep IDs
+// unique, because routine IDs are map keys.
 func (r *Routines) nextID(label string) string {
+	base := label
+	if r.idGen != nil {
+		if generated := r.idGen(label); generated != "" {
+			base = generated
+		}
+	}
 	n := r.counter.Add(1)
-	return fmt.Sprintf("%s#%d", label, n)
+	return fmt.Sprintf("%s#%d", base, n)
 }
 
 // mergeContexts returns a context that is cancelled when either a or b is done.
