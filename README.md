@@ -163,6 +163,8 @@ err := limiter.Call(ctx, jack.PriorityHigh, func(ctx context.Context) error {
 
 ### Retry
 Exponential backoff with full jitter, configurable predicate, and per-call metrics.
+The delays come from a `Backoff`, so a service can share one policy between
+`Retry` and hand-written loops (`jack.RetryWithBackoff(backoff)`).
 
 ```go
 policy := jack.NewRetry(
@@ -329,6 +331,98 @@ reaper := jack.NewReaper(5*time.Minute,
 reaper.Touch("session-123")
 ```
 
+### LRU — Bounded Cache
+Least-recently-used cache with a hard capacity bound, optional lazy TTL, and
+eviction callbacks that run *outside* the cache lock (so they can call back into
+the cache). Unlike `Reaper`, memory is bounded even when keys are never touched
+again.
+
+```go
+cache := jack.NewLRU[string, *User](10_000,
+    jack.LRUWithTTL[string, *User](5*time.Minute),
+    jack.LRUWithOnEvict[string, *User](func(k string, v *User, why jack.EvictReason) {
+        log.Debug("evicted", k, why) // reason: lru | ttl | deleted | cleared
+    }),
+)
+
+if u, ok := cache.Get("user:42"); ok { // marks as most recently used
+    return u
+}
+
+cache.Put("user:42", u)  // returns true if this insert evicted an entry
+cache.Peek("user:42")    // read without touching recency
+```
+
+`Get` is a single mutex acquisition with no allocation, `Put` allocates one node
+(an intrusive list, so no `container/list` element), and the clock is only read
+when a TTL is configured. Reads still mutate recency, so they serialise: for a
+workload that profiles as lock-bound, shard the keyspace across several `LRU`
+instances rather than making one instance bigger.
+
+`GetOrLoad` collapses concurrent misses for the same key into **one** loader call
+(singleflight), so a cold key cannot stampede the database. The loader runs
+without the cache lock held, an already-cancelled context never starts a load,
+and a panicking loader surfaces as `*jack.CaughtPanic` instead of leaving the key
+wedged as in-flight:
+
+```go
+u, cached, err := cache.GetOrLoad(ctx, "user:42", func(ctx context.Context) (*User, error) {
+    return repo.Load(ctx, 42)
+})
+```
+
+### Pipeline — Composable Resilience Stack
+Declare the request path once instead of nesting the primitives by hand. Stages
+run outermost-first; any stage may short-circuit (shed load) or repeat the
+remainder (retry).
+
+```go
+var pipe = jack.NewPipeline(
+    jack.BreakerStage(breaker),
+    jack.BulkheadStage(bulkhead, "payments", jack.PriorityHigh),
+    jack.TimeoutStage(2*time.Second),
+    jack.ThrottleStage(throttle, jack.PriorityHigh),
+    jack.RateLimiterStage(limiter, jack.PriorityHigh),
+    jack.RetryStage(retry),
+)
+
+err := pipe.Do(ctx, func(ctx context.Context) error {
+    return client.Charge(ctx, req)
+})
+```
+
+Available stages: `BreakerStage`, `BulkheadStage`, `SemaphoreStage`,
+`AdaptiveStage`, `ThrottleStage`, `RateLimiterStage`, `RetryStage`,
+`TimeoutStage` — plus any `jack.Stage` of your own. `Pipeline` is immutable, so
+`pipe.Append(...)` returns a new pipeline and the original stays safe to share.
+
+### Backoff — Jittered Exponential Delays
+Stateless, concurrency-safe backoff calculator for your own retry loops. `Retry`
+uses the same policy internally (`RetryWithBackoff` shares one instance).
+
+```go
+backoff := jack.NewBackoff(
+    jack.BackoffWithBase(50*time.Millisecond),
+    jack.BackoffWithMax(2*time.Second),
+    jack.BackoffWithFullJitter(true), // uniform in [0, delay]: best decorrelation
+)
+
+for attempt := 0; attempt < 5; attempt++ {
+    if err := call(ctx); err == nil {
+        return nil
+    } else if err := jack.SleepBackoff(ctx, backoff.Delay(attempt)); err != nil {
+        return err
+    }
+}
+```
+
+`Delay(attempt)` is `base × multiplier^attempt` (100ms, 200ms, 400ms, … by
+default), permanently capped at `max`. The cap is hard even with jitter, the
+growth cannot overflow into a negative (busy-loop) delay at large attempt counts,
+and `Delay` allocates nothing. Use `BackoffWithJitter(0.2)` instead of
+`BackoffWithFullJitter` when a client should never retry with less than 80% of
+the computed delay.
+
 ### Lifetime
 Scheduled callbacks with keep-alive resets.
 
@@ -468,6 +562,35 @@ err := mu.SafeCtx(ctx, func() error {
 })
 ```
 
+### KeyedLocker — Per-Key Mutex
+Mutual exclusion per key without a map of mutexes: keys are hashed onto a fixed
+set of stripes, so memory stays O(stripes) no matter how many keys you see.
+Acquisition is context-aware, which makes it usable on request paths
+(per-account ordering, cache-stampede control, per-user serialisation).
+
+```go
+var locks jack.KeyedLocker   // zero value is ready to use
+
+// Simple scope.
+locks.Do("account:"+id, func() { rebalance(id) })
+
+// Context-aware: gives up instead of queueing forever.
+if err := locks.DoCtx(ctx, "account:"+id, func() error {
+    return charge(id)
+}); err != nil {
+    return err
+}
+
+// Non-blocking attempt.
+if locks.TryLock("account:"+id) {
+    defer locks.Unlock("account:" + id)
+    // ...
+}
+```
+
+Keys that hash to the same stripe are serialised unnecessarily — size the stripe
+count (`jack.KeyedLockerWithStripes(4096)`) for the concurrency you expect.
+
 ### Helpers
 Convenience functions for common patterns.
 
@@ -522,6 +645,44 @@ rt.Metrics().Active.Load()
 limiter.Metrics().CurrentLimit.Load()
 ```
 
+Every component also implements `jack.MetricsCollector`, so the same numbers can be
+scraped in Prometheus text format — no extra dependency required:
+
+```go
+http.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+    err := jack.WritePrometheusWithPrefix(w, "jack",
+        jack.WithName("api", pool),
+        jack.WithName("api", queue),
+        jack.WithName("api", rateLimiter),
+        jack.WithName("api", breaker),
+        jack.WithName("shards", ring),
+    )
+    if err != nil {
+        http.Error(w, err.Error(), http.StatusInternalServerError)
+    }
+})
+```
+
+Custom collectors are just a function (`jack.MetricsFunc`) that emits `jack.MetricSample`
+values, so application-specific gauges can be exposed alongside jack's own.
+
+Notes on the exposition path, which runs on every scrape:
+
+- Cumulative totals are emitted as `# TYPE … counter`, state values as `gauge`,
+  so `rate()`/`increase()` get the right reset semantics.
+- Series are sorted and de-duplicated: if two collectors expose the same name and
+  labels, `WritePrometheus` returns an error naming the series instead of writing
+  a body Prometheus rejects. Use `WithName` to disambiguate instances.
+- Rows, names and label blocks are rendered once per sample (no work inside the
+  sort comparator), so a scrape of a few hundred series allocates a few hundred
+  small strings rather than tens of thousands.
+
+The component counters themselves are plain atomics incremented on the operation
+path (a hit/miss counter on a cache, an acquisition counter on a limiter). That
+costs a handful of nanoseconds and is contended only as much as the operation
+already is; there is no locking, allocation or clock read added to those paths.
+
 ---
 
 ## Error Handling
@@ -558,6 +719,10 @@ if cp, ok := err.(*jack.CaughtPanic); ok {
 | Prioritised async work queue | `Queue` |
 | Track and terminate all goroutines | `Routines` |
 | Bound concurrent access with priorities | `Semaphore` |
+| Serialise work per key without a mutex per key | `KeyedLocker` |
+| Bounded in-memory cache with LRU eviction | `LRU` |
+| Compose breaker/limiter/retry into one call path | `Pipeline` |
+| Jittered exponential backoff for custom retry loops | `Backoff` |
 | Eliminate cache-line contention on counters | `PLocal` / `PLocalCounter` |
 | Distribute keys across nodes with minimal rebalancing | `HashRing` |
 | Deduplicate concurrent identical requests | `Flight` / `OnceGroup` |
@@ -602,6 +767,14 @@ go test -bench=. -benchmem -cpu=8 -run='^$' ./...
 ```
 
 Race detector is your friend. Jack is race-free by design.
+
+`lab/` is an experimental scratch area — it is deliberately excluded from the
+build, vet and test gates, so `go build ./...` may fail while an experiment is
+in flux. Use the library-only package list when you need a strict build:
+
+```bash
+go build $(go list -e ./... | grep -v '/lab')
+```
 
 ---
 
