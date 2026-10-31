@@ -347,3 +347,42 @@ func TestLooperNilTask(t *testing.T) {
 
 	NewLooper(nil)
 }
+
+// TestLooperOptionsAndState covers the option surface and the IsRunning /
+// FailureCount accessors.
+func TestLooperOptionsAndState(t *testing.T) {
+	var runs atomic.Int32
+	l := NewLooper(func() error {
+		runs.Add(1)
+		return nil
+	},
+		WithLooperName("probe"),
+		WithLooperInterval(5*time.Millisecond),
+		WithLooperJitter(0.1),
+		WithLooperBackoff(true),
+		WithLooperMaxInterval(time.Second),
+		WithLooperMinInterval(time.Millisecond),
+		WithLooperImmediate(true),
+		WithLooperContext(context.Background()),
+		WithLooperLogger(logger),
+	)
+
+	if l.IsRunning() {
+		t.Fatal("expected the looper to be stopped before Start")
+	}
+	if l.FailureCount() != 0 {
+		t.Fatalf("expected 0 failures, got %d", l.FailureCount())
+	}
+
+	l.Start()
+	waitForCondition(t, 2*time.Second, func() bool { return runs.Load() >= 2 },
+		"looper did not execute repeatedly")
+
+	if !l.IsRunning() {
+		t.Fatal("expected the looper to report running")
+	}
+	l.Stop()
+	if l.IsRunning() {
+		t.Fatal("expected the looper to report stopped after Stop")
+	}
+}

@@ -417,3 +417,99 @@ func TestLifetimeManager_StopBeforeTimer(t *testing.T) {
 		t.Errorf("PendingCount should be 0 after StopAll, got %d", lm.PendingCount())
 	}
 }
+
+// TestLifetimeOptionsAndTimerLifecycle covers the option surface plus the
+// schedule/cancel/query/stop paths not exercised by the focused tests.
+func TestLifetimeOptionsAndTimerLifecycle(t *testing.T) {
+	lm := NewLifetime(
+		LifetimeWithShards(8),
+		LifetimeWithMinTick(5*time.Millisecond),
+		LifetimeWithTimerLimit(time.Minute),
+		LifetimeWithLogger(logger),
+	)
+	defer lm.StopAll()
+
+	if lm.shardCount != 8 {
+		t.Fatalf("expected 8 shards, got %d", lm.shardCount)
+	}
+	if lm.minTick != 5*time.Millisecond {
+		t.Fatalf("expected min tick 5ms, got %v", lm.minTick)
+	}
+	if lm.Metrics() == nil {
+		t.Fatal("expected metrics")
+	}
+
+	// ScheduleTimed fires the callback and reports pending state meanwhile.
+	fired := make(chan string, 1)
+	lm.ScheduleTimed(context.Background(), "job-1", func(_ context.Context, id string) {
+		fired <- id
+	}, 10*time.Millisecond)
+
+	if !lm.HasPending("job-1") {
+		t.Fatal("expected job-1 to be pending")
+	}
+	if got := lm.PendingCount(); got != 1 {
+		t.Fatalf("expected PendingCount 1, got %d", got)
+	}
+	if d, ok := lm.GetRemainingDuration("job-1"); !ok || d <= 0 {
+		t.Fatalf("expected a positive remaining duration, got %v (ok=%v)", d, ok)
+	}
+	if _, ok := lm.GetRemainingDuration("missing"); ok {
+		t.Fatal("expected no duration for an unknown id")
+	}
+
+	select {
+	case id := <-fired:
+		if id != "job-1" {
+			t.Fatalf("unexpected callback id %q", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed callback did not fire")
+	}
+
+	// CancelTimed removes a pending timer exactly once.
+	lm.ScheduleTimed(context.Background(), "job-2", func(context.Context, string) {
+		t.Error("cancelled callback must not run")
+	}, time.Hour)
+	if !lm.CancelTimed("job-2") {
+		t.Fatal("expected CancelTimed to report true")
+	}
+	if lm.CancelTimed("job-2") {
+		t.Fatal("expected the second CancelTimed to report false")
+	}
+
+	// Schedule wraps a FuncCtx.
+	ran := make(chan struct{}, 1)
+	lm.Schedule(context.Background(), "job-3", func(context.Context) error {
+		ran <- struct{}{}
+		return nil
+	}, 10*time.Millisecond)
+	select {
+	case <-ran:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Schedule callback did not fire")
+	}
+
+	// ExecuteCtxWithLifetime forwards hooks and schedules Vitals.Timed.
+	timed := make(chan struct{}, 1)
+	v := NewVitals(VitalsWithTimed(func(context.Context, string) { timed <- struct{}{} }, 10*time.Millisecond))
+	if err := lm.ExecuteCtxWithLifetime(context.Background(), "job-4", v, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("ExecuteCtxWithLifetime: %v", err)
+	}
+	select {
+	case <-timed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lifetime timed callback did not fire")
+	}
+
+	// Stop(ids...) cancels only the named timers.
+	lm.ScheduleTimed(context.Background(), "job-5", func(context.Context, string) {}, time.Hour)
+	lm.ScheduleTimed(context.Background(), "job-6", func(context.Context, string) {}, time.Hour)
+	lm.Stop("job-5")
+	if lm.HasPending("job-5") {
+		t.Fatal("expected Stop to cancel job-5")
+	}
+	if !lm.HasPending("job-6") {
+		t.Fatal("expected Stop to leave job-6 pending")
+	}
+}
