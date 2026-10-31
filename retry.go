@@ -3,14 +3,14 @@ package jack
 import (
 	"context"
 	"errors"
-	"math"
-	"math/rand/v2"
 	"sync/atomic"
 	"time"
 )
 
 var (
 	ErrRetryExhausted = errors.New("retry attempts exhausted")
+	// ErrRetryNilFunc is returned by Do when no function is supplied.
+	ErrRetryNilFunc = errors.New("jack: retry function is nil")
 )
 
 // RetryMetrics tracks retry operational statistics.
@@ -67,6 +67,17 @@ func RetryWithJitter(enabled bool) RetryOption {
 	return func(p *Retry) { p.jitter = enabled }
 }
 
+// RetryWithBackoff replaces the delay calculation with a shared Backoff, so a
+// service can use one policy for both manual retry loops and Retry.Do. The
+// policy's jitter strategy is used as-is (its cap still applies).
+func RetryWithBackoff(b *Backoff) RetryOption {
+	return func(p *Retry) {
+		if b != nil {
+			p.backoff = b
+		}
+	}
+}
+
 // RetryWithRetryIf replaces the default retry predicate.
 // By default all non-nil errors are retried. Supply a custom function to skip
 // retrying on permanent errors (e.g. 404, validation failures).
@@ -88,10 +99,11 @@ func RetryWithOnRetry(fn func(attempt int, err error)) RetryOption {
 // across many Do / DoCtx calls — it is safe for concurrent use.
 type Retry struct {
 	maxAttempts int
-	baseDelay   time.Duration
-	maxDelay    time.Duration
-	multiplier  float64
-	jitter      bool
+	baseDelay   time.Duration // folded into backoff at construction
+	maxDelay    time.Duration // folded into backoff at construction
+	multiplier  float64       // folded into backoff at construction
+	jitter      bool          // folded into backoff at construction
+	backoff     *Backoff
 	retryIf     func(error) bool
 	onRetry     func(attempt int, err error)
 	metrics     *RetryMetrics
@@ -101,17 +113,37 @@ type Retry struct {
 func NewRetry(opts ...RetryOption) *Retry {
 	p := &Retry{
 		maxAttempts: 3,
-		baseDelay:   100 * time.Millisecond,
-		maxDelay:    30 * time.Second,
-		multiplier:  2.0,
+		baseDelay:   defaultBackoffBase,
+		maxDelay:    defaultBackoffMax,
+		multiplier:  defaultBackoffMultiplier,
 		jitter:      true,
 		retryIf:     func(err error) bool { return err != nil },
 		metrics:     &RetryMetrics{},
 	}
 	for _, opt := range opts {
-		opt(p)
+		if opt != nil {
+			opt(p)
+		}
+	}
+	if p.backoff == nil {
+		p.backoff = p.buildBackoff()
 	}
 	return p
+}
+
+// buildBackoff translates the legacy delay options into a Backoff.
+func (p *Retry) buildBackoff() *Backoff {
+	opts := []BackoffOption{
+		BackoffWithBase(p.baseDelay),
+		BackoffWithMax(p.maxDelay),
+	}
+	if p.multiplier >= 1 {
+		opts = append(opts, BackoffWithMultiplier(p.multiplier))
+	}
+	if p.jitter {
+		opts = append(opts, BackoffWithFullJitter(true))
+	}
+	return NewBackoff(opts...)
 }
 
 // Metrics returns the policy's operational metrics.
@@ -119,35 +151,56 @@ func (p *Retry) Metrics() *RetryMetrics { return p.metrics }
 
 // Do executes fn according to the policy, retrying on retryable errors.
 // The provided context governs the total deadline; each individual attempt
-// also respects context cancellation.
+// also respects context cancellation. A nil context behaves like
+// context.Background().
 // Returns the last error wrapped in ErrRetryExhausted if all attempts fail.
 func (p *Retry) Do(ctx context.Context, fn func(context.Context) error) error {
+	if fn == nil {
+		return ErrRetryNilFunc
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// A Retry built as a zero value should still work: fall back to the
+	// package defaults instead of dereferencing nil fields.
+	maxAttempts := p.maxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	m := p.metrics
+	if m == nil {
+		m = &RetryMetrics{}
+	}
+	retryIf := p.retryIf
+	if retryIf == nil {
+		retryIf = func(err error) bool { return err != nil }
+	}
+
 	var lastErr error
-	for attempt := 0; attempt < p.maxAttempts; attempt++ {
-		if ctx.Err() != nil {
-			p.metrics.Timeouts.Add(1)
-			p.metrics.Failures.Add(1)
-			return ctx.Err()
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			m.Timeouts.Add(1)
+			return err
 		}
 
-		p.metrics.Attempts.Add(1)
+		m.Attempts.Add(1)
 		lastErr = fn(ctx)
 
 		if lastErr == nil {
-			p.metrics.Successes.Add(1)
+			m.Successes.Add(1)
 			return nil
 		}
 
 		if isTimeout(lastErr) {
-			p.metrics.Timeouts.Add(1)
+			m.Timeouts.Add(1)
 		}
 
-		if !p.retryIf(lastErr) {
-			p.metrics.Failures.Add(1)
+		if !retryIf(lastErr) {
+			m.Failures.Add(1)
 			return lastErr
 		}
 
-		if attempt == p.maxAttempts-1 {
+		if attempt == maxAttempts-1 {
 			break
 		}
 
@@ -156,27 +209,38 @@ func (p *Retry) Do(ctx context.Context, fn func(context.Context) error) error {
 			p.onRetry(attempt+1, lastErr)
 		}
 
-		select {
-		case <-ctx.Done():
-			p.metrics.Timeouts.Add(1)
-			p.metrics.Failures.Add(1)
+		if !waitRetry(ctx, delay) {
+			m.Timeouts.Add(1)
 			return ctx.Err()
-		case <-time.After(delay):
 		}
 	}
 
-	p.metrics.Failures.Add(1)
+	m.Failures.Add(1)
 	return errors.Join(ErrRetryExhausted, lastErr)
+}
+
+// waitRetry waits for d, or reports false when ctx finishes first. It uses one
+// timer per call and stops it, unlike time.After in a loop, which keeps a timer
+// armed for up to maxDelay after a cancelled call and shows up as memory growth
+// under load.
+func waitRetry(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // delay computes the backoff duration for a given attempt index (0-based).
 func (p *Retry) delay(attempt int) time.Duration {
-	d := float64(p.baseDelay) * math.Pow(p.multiplier, float64(attempt))
-	if p.maxDelay > 0 && time.Duration(d) > p.maxDelay {
-		d = float64(p.maxDelay)
+	if p.backoff == nil {
+		return 0
 	}
-	if p.jitter {
-		d = rand.Float64() * d // full jitter: uniform [0, d]
-	}
-	return time.Duration(d)
+	return p.backoff.Delay(attempt)
 }
