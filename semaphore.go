@@ -17,6 +17,10 @@ type SemaphoreMetrics struct {
 	Timeouts      atomic.Uint64
 	QueueDepth    atomic.Int64
 	MaxQueueDepth atomic.Int64
+	// Debug counters for the slot-conservation invariant
+	// available == capacity - (grants - releases):
+	Handbacks atomic.Uint64 // cancelled-after-grant slots returned
+	Requeues  atomic.Uint64 // handoff-CAS failures requeued
 }
 
 // SemaphoreOption configures a Semaphore.
@@ -167,9 +171,42 @@ func (s *Semaphore) Acquire(ctx context.Context, p Priority) error {
 		}
 		return nil
 	case <-ctx.Done():
-		w.cancelled.Store(true)
+		// The grant and the cancellation race: Release may publish the
+		// grant (granted=true under queueMu) at the same instant ctx fires,
+		// and select picks arbitrarily. Serialize under queueMu — Release
+		// publishes granted while holding it — and if the slot was handed
+		// to us, hand it back; a cancelled caller must never consume it,
+		// or capacity leaks one slot per race and the semaphore deadlocks.
+		s.queueMu.Lock()
+		granted := w.granted.Load()
+		removed := false
+		if !granted {
+			// Still queued: remove ourselves so cancelled waiters never
+			// accumulate as tombstones that every Release must skip.
+			for p := 0; p < priorityCount; p++ {
+				if s.queues[p].remove(w) {
+					removed = true
+					s.metrics.QueueDepth.Add(-1) // our queue exit
+					break
+				}
+			}
+			w.cancelled.Store(true)
+			granted = w.granted.Load() // re-check: grantor may hold queueMu next
+		}
+		s.queueMu.Unlock()
 		s.metrics.Rejected.Add(1)
-		s.metrics.QueueDepth.Add(-1)
+		if granted {
+			// The granting Release already decremented QueueDepth; hand the
+			// slot back so a cancelled caller never consumes capacity.
+			s.metrics.Handbacks.Add(1)
+			s.Release()
+			return ctx.Err()
+		}
+		if !removed {
+			// Popped by CoDel eviction or a lost handoff: whoever popped it
+			// owns the depth accounting for our queue exit.
+			s.metrics.QueueDepth.Add(-1)
+		}
 		return ctx.Err()
 	}
 }
@@ -186,32 +223,49 @@ func (s *Semaphore) Release() {
 		}
 
 		s.queueMu.Lock()
-		w := s.findWaiterLocked()
-		s.queueMu.Unlock()
-
+		w, p := s.findWaiterLocked()
 		if w == nil {
+			s.queueMu.Unlock()
 			return
 		}
 		if w.cancelled.Load() {
+			s.queueMu.Unlock()
 			continue
 		}
 
+		// Hand off under queueMu so the grant is published (granted=true)
+		// before any cancellation by the waiter can be observed, and a
+		// stolen slot requeues the waiter under the same lock instead of
+		// dropping it — a dropped waiter blocks in Acquire forever.
 		for {
 			avail := s.available.Load()
 			if avail <= 0 {
+				// A concurrent acquirer (TryAcquire or another Release's
+				// handoff) took the released slot first.
+				s.metrics.Requeues.Add(1)
+				s.queues[p].pushFront(w)
+				s.queueMu.Unlock()
 				return
 			}
 			if s.available.CompareAndSwap(avail, avail-1) {
-				if w.cancelled.Load() {
-					s.available.Add(1)
-					break
-				}
-				w.closeCh()
-				s.metrics.AcquiredSlow.Add(1)
-				s.metrics.QueueDepth.Add(-1)
-				return
+				break
 			}
 		}
+		w.granted.Store(true)
+		s.queueMu.Unlock()
+
+		if w.cancelled.Load() {
+			// Cancelled between grant publication and wake-up: the caller
+			// hands the slot back via its own path, so drop it here.
+			s.metrics.Handbacks.Add(1)
+			s.available.Add(1)
+			s.metrics.AcquiredSlow.Add(1)
+			continue
+		}
+		w.closeCh()
+		s.metrics.AcquiredSlow.Add(1)
+		s.metrics.QueueDepth.Add(-1)
+		return
 	}
 }
 
@@ -260,8 +314,9 @@ func (s *Semaphore) updateQueueDepth(depth int64) {
 // In dropping mode, waiters older than maxSojourn are evicted via closeChWithErr so
 // they wake immediately. In normal mode, age eviction is skipped — the waiter's own
 // context handles timeout, preserving priority ordering correctness.
-// Caller must hold queueMu.
-func (s *Semaphore) findWaiterLocked() *waiter {
+// Caller must hold queueMu. The returned priority is the queue the waiter
+// was popped from, so a lost handoff (Release requeue path) can restore it.
+func (s *Semaphore) findWaiterLocked() (*waiter, int) {
 	now := time.Now().UnixNano()
 
 	oldest := int64(0)
@@ -318,7 +373,7 @@ func (s *Semaphore) findWaiterLocked() *waiter {
 					s.metrics.QueueDepth.Add(-1)
 					continue
 				}
-				return w
+				return w, p
 			}
 		} else {
 			for q.len() > 0 {
@@ -330,11 +385,11 @@ func (s *Semaphore) findWaiterLocked() *waiter {
 					s.metrics.QueueDepth.Add(-1)
 					continue
 				}
-				return w
+				return w, p
 			}
 		}
 	}
-	return nil
+	return nil, -1
 }
 
 // resize adjusts the available slot count by delta (positive = add, negative = remove).

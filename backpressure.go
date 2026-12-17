@@ -40,6 +40,10 @@ type backpressureMetrics struct {
 // err is set before closing ch so the waiting goroutine can distinguish
 // a successful grant (err==nil) from a close or CoDel drop (err!=nil).
 type waiter struct {
+	// granted is set under queueMu by Semaphore.Release before the slot
+	// handoff is published, so Acquire's cancellation path can serialize
+	// against the grant: see Semaphore.Acquire.
+	granted   atomic.Bool
 	ch        chan struct{}
 	enqueueAt int64
 	cancelled atomic.Bool
@@ -74,6 +78,34 @@ type waiterQueue struct {
 // push appends a waiter to the end of the queue.
 func (q *waiterQueue) push(w *waiter) {
 	q.waiters = append(q.waiters, w)
+}
+
+// remove deletes a specific waiter (identity comparison) from anywhere in
+// the queue. Used by Acquire's cancellation path so cancelled waiters never
+// accumulate as tombstones that every Release must skip. Reports whether
+// the waiter was found (false = already popped/granted).
+func (q *waiterQueue) remove(w *waiter) bool {
+	for i := q.head; i < len(q.waiters); i++ {
+		if q.waiters[i] == w {
+			copy(q.waiters[i:], q.waiters[i+1:])
+			q.waiters[len(q.waiters)-1] = nil
+			q.waiters = q.waiters[:len(q.waiters)-1]
+			return true
+		}
+	}
+	return false
+}
+
+// pushFront returns a waiter to the head of the queue, preserving its
+// priority age order after a lost handoff (see Semaphore.Release).
+func (q *waiterQueue) pushFront(w *waiter) {
+	if q.head > 0 {
+		q.head--
+		q.waiters[q.head] = w
+		return
+	}
+	// head==0: prepend (rare — only right after a compaction boundary).
+	q.waiters = append([]*waiter{w}, q.waiters...)
 }
 
 // popFIFO removes and returns the oldest waiter; compacts the slice periodically.
