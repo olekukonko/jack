@@ -2,6 +2,7 @@ package jack
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -336,5 +337,118 @@ func TestSemaphoreQueueDepthAccuracy(t *testing.T) {
 	finalDepth := s.Metrics().QueueDepth.Load()
 	if finalDepth != 0 {
 		t.Fatalf("expected queue depth 0 after all waiters finished, got %d", finalDepth)
+	}
+}
+
+// wakeupTimeout is far beyond what a wake-up takes; reaching it means it was lost.
+const wakeupTimeout = 2 * time.Second
+
+// A Release that ran between a caller's failed fast path and its entry into the
+// queue found nobody to wake. The caller then waited although a slot was free.
+func TestSemaphoreReleaseWhileEnqueueing(t *testing.T) {
+	const rounds = 100000
+	for round := 0; round < rounds; round++ {
+		s := NewSemaphore(1)
+		s.TryAcquire(PriorityHigh)
+
+		ctx, cancel := context.WithTimeout(context.Background(), wakeupTimeout)
+		done := make(chan error, 1)
+		go func() { done <- s.Acquire(ctx, PriorityHigh) }()
+		if round%2 == 0 {
+			runtime.Gosched()
+		}
+		s.Release()
+		err := <-done
+		cancel()
+		if err != nil {
+			t.Fatalf("round %d: waiter not woken (%v), available = %d", round, err, s.Available())
+		}
+	}
+}
+
+// Slots added by a limit increase must reach callers that are already waiting.
+func TestSemaphoreResizeWakesWaiters(t *testing.T) {
+	const added = 3
+	s := NewSemaphore(1)
+	s.TryAcquire(PriorityHigh)
+
+	ctx, cancel := context.WithTimeout(context.Background(), wakeupTimeout)
+	defer cancel()
+	done := make(chan error, added)
+	for i := 0; i < added; i++ {
+		go func() { done <- s.Acquire(ctx, PriorityHigh) }()
+	}
+	for s.Metrics().QueueDepth.Load() < added && ctx.Err() == nil {
+		runtime.Gosched()
+	}
+	s.resize(added)
+	for i := 0; i < added; i++ {
+		if err := <-done; err != nil {
+			t.Fatalf("waiter %d not woken by the new slots: %v", i, err)
+		}
+	}
+	if got := s.Available(); got != 0 {
+		t.Errorf("available = %d, want 0", got)
+	}
+}
+
+// TestSemaphoreAcquireGrantVsCancelNoLeak reproduces the slot-leak bug this
+// file exists to guard: when a slot handoff to a waiter races that waiter's
+// context cancellation, the caller may observe ctx.Err() for a slot it
+// already owns. Before the queueMu-serialized grant protocol (see
+// Semaphore.Acquire/Release), every such race leaked one slot, draining
+// capacity to zero and deadlocking all later Acquires.
+func TestSemaphoreAcquireGrantVsCancelNoLeak(t *testing.T) {
+	const (
+		capacity    = 4
+		iterations  = 100
+		holders     = capacity
+		cancelsIter = 16
+	)
+	s := NewSemaphore(capacity)
+
+	for iter := 0; iter < iterations; iter++ {
+		var wg sync.WaitGroup
+
+		// Holders: bounded acquire/release cycles against the live slots.
+		for i := 0; i < holders; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 200; j++ {
+					if err := s.Acquire(context.Background(), PriorityMedium); err != nil {
+						return
+					}
+					s.Release()
+				}
+			}()
+		}
+
+		// Cancellers: queue waiters whose contexts die immediately — the
+		// grant-vs-cancel race window. A granted canceller releases; a
+		// cancelled one never consumed a slot.
+		for i := 0; i < cancelsIter; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx, cancel := context.WithCancel(context.Background())
+				go cancel()
+				if err := s.Acquire(ctx, PriorityMedium); err != nil {
+					return
+				}
+				s.Release()
+			}()
+		}
+
+		wg.Wait()
+
+		// Invariant: every granted slot was released, and no cancelled
+		// waiter consumed one — capacity must be fully restored.
+		if got := s.Available(); got != capacity {
+			time.Sleep(50 * time.Millisecond)
+			if got = s.Available(); got != capacity {
+				t.Fatalf("slot leak at iteration %d: Available()=%d, want %d", iter, got, capacity)
+			}
+		}
 	}
 }

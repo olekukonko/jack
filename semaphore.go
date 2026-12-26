@@ -158,6 +158,12 @@ func (s *Semaphore) Acquire(ctx context.Context, p Priority) error {
 		s.queueMu.Unlock()
 		return ErrSemaphoreClosed
 	}
+	// Try again under queueMu. Release frees its slot before it looks for a
+	// waiter, so either this sees the slot or that Release sees this waiter.
+	if s.TryAcquire(p) {
+		s.queueMu.Unlock()
+		return nil
+	}
 	s.queues[int(p)].push(w)
 	depth := s.queueDepthLocked()
 	s.queueMu.Unlock()
@@ -216,7 +222,11 @@ func (s *Semaphore) Acquire(ctx context.Context, p Priority) error {
 func (s *Semaphore) Release() {
 	s.available.Add(1)
 	s.metrics.Released.Add(1)
+	s.handOff()
+}
 
+// handOff gives one free slot to the next live waiter, if there are both.
+func (s *Semaphore) handOff() {
 	for {
 		if s.closed.Load() {
 			return
@@ -401,6 +411,9 @@ func (s *Semaphore) resize(delta int) {
 	}
 	if delta > 0 {
 		s.available.Add(int64(delta))
+		for i := 0; i < delta; i++ {
+			s.handOff()
+		}
 		return
 	}
 	for i := 0; i < -delta; i++ {
